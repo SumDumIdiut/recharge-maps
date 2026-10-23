@@ -105,6 +105,8 @@ internal class MapGroup
     [JsonProperty("reward")] public MapReward Reward;
     [JsonProperty("objects")] public List<Newtonsoft.Json.Linq.JObject> Objects = new List<Newtonsoft.Json.Linq.JObject>();
     [JsonProperty("courses")] public List<MapCourse> Courses;
+    // Overlay maps: the level courses' own respawn points the editor moved ([x, y]) or removed (null), by level course number.
+    [JsonProperty("levelRespawns")] public Newtonsoft.Json.Linq.JObject LevelRespawns;
     // More spawns, cycled with Q / E in game (after the main one).
     [JsonProperty("spawns")] public List<MapPoint> Spawns;
     // What arriving at the main spawn does to the area: { zone, music, background } (see MapMedia.ApplyArea).

@@ -24,6 +24,9 @@ internal static class MapSpawn
         _spawnIndex = 0;
         var movement = MapUpgrades.GamePlayer();
         if (movement == null) { Debug.LogWarning("[RechargeMaps] no gameplay Player to put into the map"); return; }
+        // The player is active here and is not again by the time the map is saved on the way
+        // out, so keep hold of it: it is the object that writes the checkpoint.
+        MapSaves.NotePlayer(movement);
         var player = movement.gameObject;
         var camSize = w.Def.CameraSize > 0 ? w.Def.CameraSize.Value : DefaultCamSize;
         var continuing = MapSaves.ActiveMapId == w.MapId && !MapSaves.StartedFresh;

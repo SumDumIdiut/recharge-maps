@@ -218,15 +218,30 @@ internal static class MapObjects
 
     // ---- tiles ----
 
+    // The map's own background blocks: just above the level's background scenery
+    // (the panels and decorations at -6..-8) and below the zip nodes, the blocks,
+    // the player (-3) and the ground (5). The blocks stay non-colliding, like
+    // the level's own Background tilemap.
+    private const int BackgroundBlockOrder = -5;
+
     private static void PaintTile(MapWorld w, string tilemapName, JObject obj)
     {
         var tilemap = w.Tilemap(tilemapName);
         if (w.Overlay && tilemapName == "OvergrowthSpikes")
             tilemap = w.OwnTilemap(tilemapName + " (map)", tilemapName, independentGrid: true);
+        // The level's Background tilemap sits behind the scenery, so its blocks would
+        // never show: paint the map's own copy instead.
+        else if (w.Overlay && tilemapName == "Background") tilemap = w.OwnTilemap("Background (map)", "Background");
         // A level tilemap that's switched off in this map's state (the overgrowth's
         // thorn vines at the start of the game): paint the map's own copy, which is on.
         else if (w.Overlay && !tilemap.gameObject.activeInHierarchy) tilemap = w.OwnTilemap(tilemapName + " (map)", tilemapName);
         tilemap = Grouped(w, tilemap, tilemapName, obj);
+        // The map's own background blocks are drawn in front of the level's scenery.
+        if (w.Overlay && tilemapName == "Background")
+        {
+            var renderer = tilemap.GetComponent<TilemapRenderer>();
+            if (renderer != null && renderer.sortingOrder != BackgroundBlockOrder) renderer.sortingOrder = BackgroundBlockOrder;
+        }
         var tile = TileFor(tilemapName, obj) ?? throw new Exception("no tile '" + (obj["tileName"] ?? obj["tileIndex"]) + "' for '" + tilemapName + "'");
         w.Paint(tilemap, w.CellOf(tilemap, obj), tile, MapWorld.MatrixOf(obj));
     }

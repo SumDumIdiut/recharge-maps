@@ -67,6 +67,7 @@ internal static class MapCourses
         foreach (var pair in byId)
             if (pair.Value != null)
                 MapCloneVisibility.LogCourse(pair.Value.courseNumber + (string.IsNullOrEmpty(pair.Key) ? "" : " (" + pair.Key + ")"), pair.Value.GetComponentInChildren<clonesScript>(true));
+        ApplyLevelRespawns(w);
         WireTeleporters(w);
         // Every finish line logs the run and the best time it leaves, the level's courses' too.
         foreach (var end in UnityEngine.Object.FindObjectsByType<endGate>(FindObjectsInactive.Include, FindObjectsSortMode.None))
@@ -424,6 +425,8 @@ internal static class MapCourses
             box.isTrigger = true;
             box.offset = new Vector2(r.Dx / s.x, r.Dy / s.y);
             box.size = new Vector2(Mathf.Abs(r.W / s.x), Mathf.Abs(r.H / s.y));
+            Debug.Log("[RechargeMaps] timer reset " + i + " of course " + course.courseNumber + " at " + (Vector2)gate.transform.position + ", trigger " + box.bounds.size);
+            if (gate.GetComponent<MapResetGuard>() == null) gate.gameObject.AddComponent<MapResetGuard>();
         }
         for (int i = resets.Count; i < have.Count; i++)
         {
@@ -463,6 +466,76 @@ internal static class MapCourses
             Reflect.SetField(start, "resetPoint", course.resetPoint.gameObject);
         Debug.Log("[RechargeMaps] course " + course.courseNumber + " respawns a run at " + how + " reset point, " + (course.resetPoint.position - start.transform.position) + " from its start gate");
     }
+
+    // The level courses' own respawn points the editor moved or removed: the course's
+    // reset point (where a failed run of that course respawns) moves with them. A removed
+    // one leaves the run respawning at the player's last checkpoint instead.
+    private static void ApplyLevelRespawns(MapWorld w)
+    {
+        if (w.Group.LevelRespawns == null) return;
+        foreach (var prop in w.Group.LevelRespawns.Properties())
+        {
+            if (!int.TryParse(prop.Name, out var n)) continue;
+            var course = LevelCourse(n);
+            if (course == null) { Debug.LogWarning("[RechargeMaps] no level course " + n + " for its respawn edit"); continue; }
+            var start = course.GetComponentInChildren<startGate>(true);
+            var gateField = Reflect.FieldOf<startGate>("resetPoint") != null;
+            var oldPoint = course.resetPoint;
+            var oldGate = gateField && start != null ? Reflect.GetField<GameObject>(start, "resetPoint") : null;
+            var spot = course.resetPoint;
+            var at = prop.Value as JArray;
+            var moved = at != null && at.Count >= 2 && IsNumber(at[0]) && IsNumber(at[1]);
+            // The level's course reset point is its own timer reset gate (respawning inside it ends the run);
+            // the start gate's is the level's checkpoint beside it, which stays where it is.
+            if (moved)
+            {
+                var x = at[0].Value<float>();
+                var y = at[1].Value<float>();
+                var live = MapWorld.Live(w.LevelPoint(x, y));
+                GameObject made = null;
+                Vector3 oldPos = Vector3.zero;
+                if (spot != null) { oldPos = spot.position; spot.position = new Vector3(live.x, live.y, oldPos.z); }
+                else
+                {
+                    made = new GameObject("Course respawn (moved)");
+                    made.transform.SetParent(w.Root, false);
+                    made.transform.position = live;
+                    course.resetPoint = made.transform;
+                }
+                var target = course.resetPoint;
+                Debug.Log("[RechargeMaps] level course " + n + " respawn moved to (" + x + ", " + y + ")");
+                if (start != null && gateField) Reflect.SetField(start, "resetPoint", target.gameObject);
+                w.OnUnload(() =>
+                {
+                    if (spot != null) spot.position = oldPos;
+                    if (course != null) course.resetPoint = oldPoint;
+                    if (start != null && gateField) Reflect.SetField(start, "resetPoint", oldGate);
+                    if (made != null) UnityEngine.Object.Destroy(made);
+                });
+            }
+            else
+            {
+                var holder = new GameObject("Course respawn (last checkpoint)");
+                holder.transform.SetParent(w.Root, false);
+                holder.AddComponent<MapCheckpointHolder>();
+                holder.AddComponent<MapRunEndOnRespawn>().Course = course;
+                var oldCols = spot != null ? spot.GetComponents<Collider2D>().Where(c => c.enabled).ToList() : new List<Collider2D>();
+                foreach (var c in oldCols) c.enabled = false;
+                course.resetPoint = holder.transform;
+                if (start != null && gateField) Reflect.SetField(start, "resetPoint", holder);
+                Debug.Log("[RechargeMaps] level course " + n + " respawn removed: a failed run respawns at the last checkpoint");
+                w.OnUnload(() =>
+                {
+                    if (course != null) course.resetPoint = oldPoint;
+                    if (start != null && gateField) Reflect.SetField(start, "resetPoint", oldGate);
+                    foreach (var c in oldCols) if (c != null) c.enabled = true;
+                    if (holder != null) UnityEngine.Object.Destroy(holder);
+                });
+            }
+        }
+    }
+
+    private static bool IsNumber(JToken t) => t != null && (t.Type == JTokenType.Integer || t.Type == JTokenType.Float);
 
     // Items linked to one of the level's own courses: moved into that course
     // (a box becomes its upgrade) and taken out again on unload.
@@ -606,5 +679,101 @@ internal class MapFinishLog : MonoBehaviour
         if (course == null) yield break;
         MapSaves.SaveCourseRun(course);
         Debug.Log("[RechargeMaps] course " + course.courseNumber + " finished in " + run.ToString("0.00") + "s, best " + Reflect.GetField<float>(course, "bestPathTime").ToString("0.00") + "s, reward " + course.reward.ToString("0.##") + " (cash " + (globalStats.currencyLookup[globalStats.Currencies.Cash] - cashBefore).ToString("+0.##;-0.##") + ")" + (VmanScript.isCurrentlyVman ? " (V-man: not recorded)" : ""));
+    }
+}
+
+// A timer reset beside (or inside) the course's start gate: the start gate starts the run again on
+// every physics step the player stays in it (startGate.OnTriggerStay2D), undoing the reset at once.
+// While the player is in the reset, the start gates they are also standing in are switched off, and
+// back on when they have left them (so walking out of the reset and back into the start starts a run).
+internal class MapResetGuard : MonoBehaviour
+{
+    private struct Held { public Collider2D Gate; public Bounds Area; public Collider2D Player; }
+    private readonly List<Held> _held = new List<Held>();
+
+    private void OnTriggerEnter2D(Collider2D other)
+    {
+        var mover = other.GetComponentInParent<Movement>();
+        var course = GetComponentInParent<courseScript>();
+        if (mover == null || course == null) return;
+        foreach (var start in course.GetComponentsInChildren<startGate>(true))
+            foreach (var col in start.GetComponents<Collider2D>())
+            {
+                if (!col.enabled || !col.bounds.Intersects(other.bounds)) continue;
+                _held.Add(new Held { Gate = col, Area = col.bounds, Player = other });
+                col.enabled = false;
+                Debug.Log("[RechargeMaps] timer reset at " + (Vector2)transform.position + " overlaps the start gate: the gate is off until the player leaves it");
+            }
+    }
+
+    private void FixedUpdate()
+    {
+        for (int i = _held.Count - 1; i >= 0; i--)
+        {
+            var h = _held[i];
+            if (h.Gate == null || h.Player == null) { _held.RemoveAt(i); continue; }
+            if (h.Area.Intersects(h.Player.bounds))
+            {
+                // A stay message that was already queued when the gate went off.
+                var course = GetComponentInParent<courseScript>();
+                if (course != null && Reflect.GetField<bool>(course, "tracking")) course.stopTracking(h.Player.gameObject, false);
+                continue;
+            }
+            h.Gate.enabled = true;
+            _held.RemoveAt(i);
+        }
+    }
+
+    private void OnDisable()
+    {
+        foreach (var h in _held) if (h.Gate != null) h.Gate.enabled = true;
+        _held.Clear();
+    }
+}
+
+// A stand-in respawn spot for a level course whose own respawn point the map removed:
+// it follows the player's last checkpoint, so a failed run of that course respawns there.
+// The player's respawn point is in level coordinates; the game adds the floating origin
+// back on respawn, so the spot does the same to sit in the world where the player will.
+internal class MapCheckpointHolder : MonoBehaviour
+{
+    private Movement _mover;
+
+    private void Awake() => Follow();
+    private void OnEnable() => Follow();
+    private void Update() => Follow();
+    private void FixedUpdate() => Follow();
+
+    private void Follow()
+    {
+        if (_mover == null) _mover = UnityEngine.Object.FindObjectOfType<Movement>();
+        if (_mover == null) return;
+        var fo = Singleton<FloatingOrigin>.Instance;
+        transform.position = (Vector3)(_mover.respawnPoint + (fo != null ? (Vector2)fo.currentOrigin : Vector2.zero));
+    }
+}
+
+// The game's respawn puts the player at the course reset point minus 12 in y. In the level that point is a
+// timer reset gate, so respawning ends the run; here it follows the checkpoint, so a respawn is recognised
+// by the jump onto it.
+internal class MapRunEndOnRespawn : MonoBehaviour
+{
+    public courseScript Course;
+    private Movement _mover;
+    private Vector2 _last;
+    private bool _have;
+
+    private void FixedUpdate()
+    {
+        if (_mover == null) _mover = UnityEngine.Object.FindObjectOfType<Movement>();
+        if (_mover == null || Course == null) return;
+        var p = (Vector2)_mover.transform.position;
+        if (_have && (p - _last).sqrMagnitude > 40f * 40f && (p - ((Vector2)transform.position + new Vector2(0f, -12f))).sqrMagnitude < 6f * 6f && Reflect.GetField<bool>(Course, "tracking"))
+        {
+            Course.stopTracking(_mover.gameObject, false);
+            Debug.Log("[RechargeMaps] level course " + Course.courseNumber + ": the run ends at the respawn (the level's reset gate is gone)");
+        }
+        _last = p;
+        _have = true;
     }
 }

@@ -30,6 +30,23 @@ public static class MapSaves
 
     private static string _pendingMapId;
     private static bool _pendingFresh;
+
+    // The player this map is being played with, kept so it can still be saved once the game
+    // has switched them off.
+    //
+    // SaveAll finds what to save with FindObjectsByType<SaveableObject>, which by default sees
+    // only ACTIVE objects - but the game deactivates the player as the scene starts to change,
+    // and that is exactly when the save happens. So the player was never in the list, playerdata.txt
+    // was never written, HasSave() looked at that same missing file and said "never saved", and
+    // the next play wiped the whole folder. Every save was therefore losing the player, which is
+    // where the checkpoint they reached lives.
+    private static Movement _player;
+
+    public static void NotePlayer(Movement mv)
+    {
+        if (mv != null) _player = mv;
+    }
+    private static Movement Player => _player != null ? _player : MapUpgrades.GamePlayer();
     // The player chose "Base Game" / "B-side" from the map menu: the scene change
     // that follows carries no map, and that is the only thing that should end the
     // map. Entering a map reloads the gameplay scene twice, and that second load
@@ -42,7 +59,6 @@ public static class MapSaves
         StopGameSaving();
         ReleaseSave();
     }
-    private static bool _realSaveSeen;
     private static bool _savedForSceneChange;
     private static bool _leavingForBaseGame;
 
@@ -121,6 +137,10 @@ public static class MapSaves
         StartedFresh = _pendingMapId != null && _pendingFresh;
         _pendingMapId = null;
         _leavingForBaseGame = false;
+        // A new map starts with no known checkpoint, so the first one it reaches counts as a
+        // change and gets saved.
+        _lastRespawnPoint = null;
+        _lastCheckpointSave = Time.unscaledTime;
         if (ActiveMapId != null)
         {
             // Entering a map: the map's save stays swapped in for every gameplay-scene load
@@ -132,7 +152,6 @@ public static class MapSaves
         else
         {
             SaveSwap.SwapOut();
-            DropWithDeletedSave();
         }
     }
 
@@ -313,6 +332,49 @@ public static class MapSaves
         if (player != null && player.courseResetPoint != Vector2.zero) return;
         StopGameSaving();
         SaveAll(FolderFor(ActiveMapId));
+        _lastCheckpointSave = Time.unscaledTime;
+    }
+
+    // Touching a checkpoint is the one moment worth saving on: it is the position the player
+    // expects to come back to, and the game's own autosave skips it as "mid-run", so nothing
+    // else would have written it down before they closed the game.
+    private static Vector2? _lastRespawnPoint;
+    private static float _lastCheckpointSave = -999f;
+    private const float CheckpointSaveCooldown = 3f;
+
+    public static void CheckpointChanged(Movement mv)
+    {
+        if (mv == null || ActiveMapId == null || SaveSwap.IsSwapped) return;
+        var at = mv.respawnPoint;
+        // Null means "no checkpoint seen yet", so the map's first one counts as a change.
+        if (_lastRespawnPoint != null && at == _lastRespawnPoint.Value) return;
+        _lastRespawnPoint = at;
+        // Debounced: a run of checkpoints in quick succession would otherwise rewrite the save
+        // several times a second, and the player's own position may still be settling.
+        if (Time.unscaledTime - _lastCheckpointSave < CheckpointSaveCooldown) return;
+        _lastCheckpointSave = Time.unscaledTime;
+        SavePlayer();
+    }
+
+    // Just the player, and written as "not in the middle of a course run".
+    //
+    // courseResetPoint is left alone in the live game: it is only cleared for the file. Saved
+    // mid-run, it would come back on the next load and the game would send the player to the
+    // start of the course on their next death, which is the opposite of resuming at the
+    // checkpoint they last touched.
+    private static void SavePlayer()
+    {
+        var player = Player;
+        if (player == null) return;
+        var reset = player.courseResetPoint;
+        try
+        {
+            if (reset != Vector2.zero) player.courseResetPoint = Vector2.zero;
+            SaveObject(player, FolderFor(ActiveMapId));
+        }
+        catch (Exception e) { Debug.LogWarning("[RechargeMaps] saving the player at the checkpoint failed: " + e.Message); }
+        finally { player.courseResetPoint = reset; }
+        Debug.Log("[RechargeMaps] checkpoint " + player.respawnPoint + " saved to '" + FolderFor(ActiveMapId) + "'");
     }
 
     // Every frame: a scene change has started (the pause menu's own save is
@@ -360,16 +422,8 @@ public static class MapSaves
         if (loader != null) loader.manualSave();
     }
 
-    // The game's Delete Save wipes /Savedata and reloads the scene; a real save
-    // that was there and now isn't takes the map saves with it.
-    private static void DropWithDeletedSave()
-    {
-        if (SaveSwap.HasSave(SaveSwap.Game)) { _realSaveSeen = true; return; }
-        if (!_realSaveSeen) return;
-        _realSaveSeen = false;
-        SaveSwap.DeleteFolder(MapsRoot.TrimEnd('/'));
-        Debug.Log("[RechargeMaps] Base Game save deleted: map saves cleared too");
-    }
+    // Deleting the Base Game save (menu or pause menu) keeps every map's own progress in
+    // SavedataMaps/<id>; a map's progress is deleted from its own row in the picker.
 
     private static void SaveAll(string folder)
     {
@@ -383,10 +437,15 @@ public static class MapSaves
         catch (Exception e) { Debug.LogWarning("[RechargeMaps] map save folder: " + e.Message); return; }
         MapUpgrades.Save(folder);
         var saved = new System.Collections.Generic.List<string>();
-        foreach (var obj in UnityEngine.Object.FindObjectsByType<SaveableObject>(FindObjectsSortMode.None))
+        var objects = new System.Collections.Generic.List<SaveableObject>(UnityEngine.Object.FindObjectsByType<SaveableObject>(FindObjectsSortMode.None));
+        // The player is added by hand: the sweep above only sees active objects, and the game
+        // switches the player off before a save on the way out, so they were never in it.
+        var player = Player;
+        if (player != null && !objects.Contains(player)) objects.Add(player);
+        foreach (var obj in objects)
         {
             // The title scene can stay loaded beside the world with its own copies.
-            if (obj.gameObject.scene.name == "MainMenu") continue;
+            if (obj == null || obj.gameObject.scene.name == "MainMenu") continue;
             try { SaveObject(obj, folder); saved.Add(obj.GetType().Name); }
             catch (Exception e) { Debug.LogWarning("[RechargeMaps] saving " + obj.GetType().Name + " failed: " + e.Message); }
         }

@@ -19,6 +19,9 @@ internal static class MapRespawn
     public static void Tick(Movement mv)
     {
         if (mv == null) return;
+        // Reaching a checkpoint is the point worth writing down, so it is saved as it happens
+        // rather than waiting for an autosave that skips course runs - or for the game to close.
+        MapSaves.CheckpointChanged(mv);
         if (_hadBlockSwap == false && mv.blockSwapUnlocked) Singleton<colouredBlockSwapper>.Instance?.swapBlocks(true);
         _hadBlockSwap = mv.blockSwapUnlocked;
 
