@@ -66,6 +66,11 @@ internal static class MapMenuBuilder
 
     private enum MapPageKind { BaseGame, BSide, Custom }
 
+    // What a row click does. Save Info is the default "save file" view: clicking
+    // a save opens its stats popup. The other modes keep the old one-click
+    // play/delete paths and add rename, all from the same row slots.
+    private enum PickerMode { SaveInfo, Rename, Delete, Play }
+
     private struct MapPage
     {
         public string Label;
@@ -87,16 +92,19 @@ internal static class MapMenuBuilder
         public Button QuitButton;
         public Button.ButtonClickedEvent QuitClick;
         public string QuitLabel;
+        public GameObject ModeButton; // changes what a save row does when clicked
 
         private bool _open;
-        private bool _deleteMode;
+        private PickerMode _mode = PickerMode.SaveInfo;
         private int _pageIndex;
         private List<MapPage> _pages;
         private readonly Dictionary<string, int> _deleteCounters = new Dictionary<string, int>();
 
         public void Open(bool deleteMode)
         {
-            _deleteMode = deleteMode;
+            // The Delete-save-data button still opens straight into delete mode;
+            // Start Game opens the save-file view (click a save for its stats).
+            _mode = deleteMode ? PickerMode.Delete : PickerMode.SaveInfo;
             _pageIndex = 0;
             _deleteCounters.Clear();
             _pages = BuildPageList(Menu);
@@ -137,7 +145,8 @@ internal static class MapMenuBuilder
             ((RectTransform)Slots[1].transform).anchoredPosition = new Vector2(0f, topY - rowSpacing);
             ((RectTransform)Slots[2].transform).anchoredPosition = new Vector2(0f, topY - 2f * rowSpacing);
             ((RectTransform)PagerRow.transform).anchoredPosition = new Vector2(0f, pagerY);
-            ((RectTransform)PageButton.transform).anchoredPosition = new Vector2(0f, 0f);
+            ((RectTransform)PageButton.transform).anchoredPosition = new Vector2(170f, 0f);
+            UpdateModeButton();
 
             StartGame.gameObject.SetActive(false);
             if (DeleteSave != null) DeleteSave.gameObject.SetActive(false);
@@ -265,10 +274,11 @@ internal static class MapMenuBuilder
         private void OnDestroy() { RestorePickerDividers(); }
         private void OnEnable() { if (_open && _rowYs != null) ApplyPickerDividers(); }
 
-        // Escape backs out of the picker, same as the Back row.
+        // Escape backs out of the picker, same as the Back row - unless a
+        // stats/name dialog is on top, in which case that dialog takes it.
         private void Update()
         {
-            if (!_open) return;
+            if (!_open || MapSaveDialogs.IsOpen(Menu)) return;
             var kb = Keyboard.current;
             if (kb != null && kb.escapeKey.wasPressedThisFrame) Close();
         }
@@ -276,6 +286,7 @@ internal static class MapMenuBuilder
         public void Close()
         {
             if (!_open) return;
+            MapSaveDialogs.Close(Menu);
             _open = false;
             RestorePickerDividers();
             foreach (var slot in Slots) slot.SetActive(false);
@@ -314,6 +325,29 @@ internal static class MapMenuBuilder
             RefreshPage();
         }
 
+        // The mode row sits beside the page row: cycle what a save click does
+        // without needing another menu row or hiding the pager.
+        public void CycleMode()
+        {
+            _mode = (PickerMode)(((int)_mode + 1) % Enum.GetValues(typeof(PickerMode)).Length);
+            _deleteCounters.Clear();
+            RefreshPage();
+        }
+
+        private void UpdateModeButton()
+        {
+            if (ModeButton == null) return;
+            string name;
+            switch (_mode)
+            {
+                case PickerMode.Rename: name = "Rename"; break;
+                case PickerMode.Delete: name = "Delete"; break;
+                case PickerMode.Play: name = "Play"; break;
+                default: name = "Save Info"; break;
+            }
+            PauseMenuHelper.SetButtonLabel(ModeButton, "Mode: " + name + "  >");
+        }
+
         private void RefreshPage()
         {
             int startIdx = _pageIndex * RowsPerPage;
@@ -340,22 +374,70 @@ internal static class MapMenuBuilder
             bool multi = totalPages > 1;
             var pagerRt = (RectTransform)PagerRow.transform;
             pagerRt.sizeDelta = new Vector2(Mathf.Max(100f, pagerRt.sizeDelta.x), 60f);
-            PagerRow.SetActive(multi);
+            // The mode button is always available; the page button only when needed.
+            PagerRow.SetActive(true);
+            PageButton.SetActive(multi);
             if (multi) PauseMenuHelper.SetButtonLabel(PageButton, "Page " + (_pageIndex + 1) + "/" + totalPages + "  >");
+            UpdateModeButton();
         }
 
-        private string RowLabel(MapPage page) => _deleteMode ? "Delete " + page.Label : page.Label;
+        // Custom map names are user content: a name containing a '<...>' sequence would be eaten by
+        // TextMeshPro's rich-text parser (a stray <color>/<size>/unknown tag), so the row renders blank.
+        // Wrap user names in <noparse> so TMP shows them literally; built-in rows (Base Game/B-side) are safe.
+        private static string Literal(string s) => "<noparse>" + (s ?? string.Empty).Replace("</noparse>", "") + "</noparse>";
+
+        private string RowLabel(MapPage page)
+        {
+            string name = page.Kind == MapPageKind.Custom ? Literal(page.Label) : page.Label;
+            switch (_mode)
+            {
+                case PickerMode.Rename: return "Rename " + name;
+                case PickerMode.Delete: return "Delete " + name;
+                default: return name;
+            }
+        }
 
         private void ClickRow(GameObject slot, MapPage page)
         {
-            if (_deleteMode) ClickDelete(slot, page);
-            else ClickPlay(page);
+            switch (_mode)
+            {
+                case PickerMode.Rename: ClickRename(page); break;
+                case PickerMode.Delete: ClickDelete(slot, page); break;
+                case PickerMode.Play: ClickPlay(page); break;
+                default: ClickInfo(page); break;
+            }
+        }
+
+        // Default click on a save file: a popup with its stats and actions.
+        private void ClickInfo(MapPage page)
+        {
+            if (Menu == null) return;
+            bool custom = page.Kind == MapPageKind.Custom;
+            var folder = custom ? MapSaves.FolderFor(page.MapId) : SaveSwap.Game;
+            var stats = SaveStats.Read(folder, custom ? page.MapId : null);
+            Action rename = custom ? (Action)(() => ClickRename(page)) : null;
+            MapSaveDialogs.OpenStats(Menu, SaveNames.DisplayName(page.MapId, page.Label),
+                custom ? "map id: " + page.MapId : "the game's own save", stats, page.Play, rename);
+        }
+
+        private void ClickRename(MapPage page)
+        {
+            if (page.Kind != MapPageKind.Custom || Menu == null) return;
+            var id = page.MapId;
+            MapSaveDialogs.OpenName(Menu, "Rename save", "map id: " + id, SaveNames.DisplayName(id, page.Label), name =>
+            {
+                var fallback = MapDefinition.ReadName(id);
+                SaveNames.SetName(id, string.IsNullOrWhiteSpace(name) ? (string.IsNullOrWhiteSpace(fallback) ? id : fallback.Trim()) : name);
+                RefreshPage();
+            }, null);
         }
 
         private void ClickPlay(MapPage page)
         {
             page.Play();
-            if (Menu.menuOpen) Menu.menuButtonPressed();
+            // A brand-new save opens its naming dialog first; leave the menu
+            // visible so the player can actually type into it.
+            if (Menu.menuOpen && !MapSaveDialogs.IsOpen(Menu)) Menu.menuButtonPressed();
         }
 
         // Base Game/B-side: forwards every click straight to the real
@@ -425,12 +507,24 @@ internal static class MapMenuBuilder
 
         var pageGo = UnityEngine.Object.Instantiate(startGame.gameObject, pagerRow.transform);
         pageGo.name = "MapsPickerPageButton";
-        ((RectTransform)pageGo.transform).anchoredPosition = new Vector2(0f, 0f);
+        ((RectTransform)pageGo.transform).anchoredPosition = new Vector2(170f, 0f);
+        ((RectTransform)pageGo.transform).sizeDelta = new Vector2(220f, 44f);
         PauseMenuHelper.SetButtonLabel(pageGo, "Page 1/1  >");
         var pageBtn = pageGo.GetComponent<Button>();
         pageBtn.onClick = new Button.ButtonClickedEvent();
         pageBtn.onClick.AddListener(state.NextPage);
         state.PageButton = pageGo;
+
+        // Mode switch next to the pager: Save Info / Rename / Delete / Play.
+        var modeGo = UnityEngine.Object.Instantiate(pageGo, pagerRow.transform);
+        modeGo.name = "MapsModeButton";
+        ((RectTransform)modeGo.transform).anchoredPosition = new Vector2(-170f, 0f);
+        ((RectTransform)modeGo.transform).sizeDelta = new Vector2(220f, 44f);
+        PauseMenuHelper.SetButtonLabel(modeGo, "Mode: Save Info  >");
+        var modeBtn = modeGo.GetComponent<Button>();
+        modeBtn.onClick = new Button.ButtonClickedEvent();
+        modeBtn.onClick.AddListener(state.CycleMode);
+        state.ModeButton = modeGo;
 
         // Remember the quit row so picker mode can hand it back untouched.
         var quit = PauseMenuHelper.MainBit(menu).transform.Find("QuitToDesktop") as RectTransform;
@@ -484,7 +578,8 @@ internal static class MapMenuBuilder
             var id = mapId; // local copy for the closure
             // Hub installs are in folders named by hub id: shown by their Hub name, others by their own.
             var name = MapDefinition.ReadName(id);
-            pages.Add(new MapPage { Label = string.IsNullOrWhiteSpace(name) ? id : name.Trim(), Kind = MapPageKind.Custom, MapId = id, Play = () => MapManager.Instance.PlayMap(id, menu) });
+            var label = SaveNames.DisplayName(id, string.IsNullOrWhiteSpace(name) ? id : name.Trim());
+            pages.Add(new MapPage { Label = label, Kind = MapPageKind.Custom, MapId = id, Play = () => MapManager.Instance.PlayMap(id, menu) });
         }
 
         return pages;

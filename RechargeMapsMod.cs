@@ -58,7 +58,7 @@ public class RechargeMapsMod : IRechargeMod
         // The title screen already has a Player, but starting the game reloads
         // the scene and would wipe a map spawned now - so always start the
         // game first and load the map once gameplay's Player exists.
-        if (menu != null) MapManager.Instance.PlayMap(mapId, menu, asNewGame: true);
+        if (menu != null) MapManager.Instance.PlayMap(mapId, menu, asNewGame: true, promptName: false);
         else Debug.LogWarning("[RechargeMaps] no menu to start test map '" + mapId + "' from");
     }
 

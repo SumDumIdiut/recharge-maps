@@ -61,17 +61,34 @@ internal class MapManager : MonoBehaviour
     }
 
     // asNewGame: start the map over (the map maker's test runs).
-    public void PlayMap(string mapId, pauseMenuScript menu, bool asNewGame = false)
+    // promptName: a brand-new save asks for a display name first; the map
+    // maker's unattended "Test in game" launch passes false so it never blocks.
+    public void PlayMap(string mapId, pauseMenuScript menu, bool asNewGame = false, bool promptName = true)
     {
         if (menu == null) { Debug.LogWarning("[RechargeMaps] no pause menu to change scene with - can't play '" + mapId + "'"); return; }
         var def = MapDefinition.Read(mapId);
+
         // The doors close, the scene loads and the map is built behind them; the game's own
         // changeScene is the fallback. The save and pending map are set up before the scene goes.
-        DoorTransition.Run(menu, false, () =>
+        Action start = () => DoorTransition.Run(menu, false, () =>
         {
+            SaveNames.NotePlayed(mapId);
             MapSaves.BeginMapScene(mapId, def?.Player, asNewGame);
             _pendingMapId = mapId;
         });
+
+        var mapName = string.IsNullOrWhiteSpace(def?.Name) ? mapId : def.Name.Trim();
+        bool creating = asNewGame || !SaveSwap.HasSave(MapSaves.FolderFor(mapId));
+        if (creating && promptName && !SaveNames.HasCustomName(mapId))
+        {
+            MapSaveDialogs.OpenName(menu, "Name new save", "map id: " + mapId, mapName,
+                name => { SaveNames.SetName(mapId, string.IsNullOrWhiteSpace(name) ? mapName : name); start(); },
+                () => { SaveNames.SetName(mapId, mapName); start(); });
+            return;
+        }
+
+        if (!SaveNames.HasCustomName(mapId)) SaveNames.SetName(mapId, mapName);
+        start();
     }
 
     // Back to Base Game / B-side from a map: the map is saved and released as the doors close.
